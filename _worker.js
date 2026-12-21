@@ -108,6 +108,34 @@ export default {
                             'Set-Cookie': `admin_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`
                         }
                     });
+                } else if (区分大小写访问路径.startsWith('api/edgetunnel/')) {
+                    if (演示样板) return new Response(JSON.stringify({ success: false, msg: '预览模式下，无法进行此操作' }), { status: 403, headers: { 'Content-Type': 'application/json;charset=UTF-8' } });
+                    try {
+                        const body = await request.json();
+                        const accounts = await env.KV.get('usage_config.json', { type: 'json' }) || [];
+                        if (!Array.isArray(accounts)) throw new Error('账号配置格式错误');
+                        const action = 区分大小写访问路径.slice('api/edgetunnel/'.length);
+                        let result;
+                        if (action === 'scripts') {
+                            result = await 获取EdgeTunnel脚本列表(accounts, body.accountId, env);
+                        } else if (action === 'domains') {
+                            result = await 获取EdgeTunnel脚本域名(accounts, body.accountId, body.scriptNames);
+                        } else if (action === 'check') {
+                            result = await 检查EdgeTunnel更新(accounts, body.accountId, body.scriptName, env);
+                        } else if (action === 'update') {
+                            result = await 更新EdgeTunnel脚本(accounts, body.accountId, body.scriptName, env);
+                        } else if (action === 'versions') {
+                            result = await 获取EdgeTunnel历史版本(accounts, body.accountId, body.scriptName);
+                        } else if (action === 'rollback') {
+                            result = await 回滚EdgeTunnel脚本(accounts, body.accountId, body.scriptName, body.versionId);
+                        } else {
+                            return new Response(JSON.stringify({ success: false, msg: '未知操作' }), { status: 404, headers: { 'Content-Type': 'application/json;charset=UTF-8' } });
+                        }
+                        return new Response(JSON.stringify({ success: true, ...result }), { status: 200, headers: { 'Content-Type': 'application/json;charset=UTF-8' } });
+                    } catch (error) {
+                        console.error('EdgeTunnel操作失败:', error);
+                        return new Response(JSON.stringify({ success: false, msg: error.message || '操作失败' }), { status: 400, headers: { 'Content-Type': 'application/json;charset=UTF-8' } });
+                    }
                 } else if (区分大小写访问路径 === 'api/add' && !演示样板) {// 增加CF账号
                     try {
                         const newConfig = await request.json();
@@ -136,7 +164,7 @@ export default {
                         // 验证 API 信息是否有效
                         const usage_result = await getCloudflareUsage(CF_JSON.Email, CF_JSON.GlobalAPIKey, CF_JSON.AccountID, CF_JSON.APIToken);
                         if (!usage_result.success) {
-                            return new Response(JSON.stringify({ success: false, msg: '无法验证该CF账号的API信息' }), { status: 400, headers: { 'Content-Type': 'application/json;charset=utf-8' } });
+                            return new Response(JSON.stringify({ success: false, msg: usage_result.msg || '无法验证该CF账号的API信息' }), { status: 400, headers: { 'Content-Type': 'application/json;charset=utf-8' } });
                         }
 
                         CF_JSON.UpdateTime = Date.now();
@@ -246,6 +274,332 @@ export default {
         })());
     }
 };
+
+const EDGETUNNEL上游脚本URL = 'https://raw.githubusercontent.com/cmliu/edgetunnel/main/_worker.js';
+const CF_WORKERS_API = 'https://api.cloudflare.com/client/v4';
+const EDGETUNNEL记录KV键 = 'edgetunnel_scripts.json';
+
+function 校验EdgeTunnel脚本名称(scriptName) {
+    const name = String(scriptName || '');
+    if (!/^[a-z0-9_][a-z0-9_-]{0,62}$/.test(name)) throw new Error('Worker 脚本名称无效');
+    return name;
+}
+
+function 标准化EdgeTunnel记录(records) {
+    if (!Array.isArray(records)) return [];
+    const unique = new Map();
+    for (const record of records) {
+        if (!record || record.accountId === undefined || record.accountId === null) continue;
+        try {
+            const scriptName = 校验EdgeTunnel脚本名称(record.scriptName);
+            const accountId = String(record.accountId);
+            const key = `${accountId}:${scriptName}`;
+            if (!unique.has(key)) unique.set(key, { accountId, scriptName });
+        } catch {
+            continue;
+        }
+    }
+    return [...unique.values()];
+}
+
+async function 获取EdgeTunnel记录(env) {
+    if (!env?.KV || typeof env.KV.get !== 'function') return [];
+    const records = await env.KV.get(EDGETUNNEL记录KV键, { type: 'json' });
+    return 标准化EdgeTunnel记录(records);
+}
+
+async function 记录EdgeTunnel脚本(env, accountId, scriptName) {
+    if (!env?.KV || typeof env.KV.put !== 'function') return;
+    const normalizedAccountId = String(accountId);
+    const normalizedScriptName = 校验EdgeTunnel脚本名称(scriptName);
+    const records = await 获取EdgeTunnel记录(env);
+    const exists = records.some(record => record.accountId === normalizedAccountId && record.scriptName === normalizedScriptName);
+    if (exists) return;
+    records.push({ accountId: normalizedAccountId, scriptName: normalizedScriptName });
+    await env.KV.put(EDGETUNNEL记录KV键, JSON.stringify(records));
+}
+
+async function 移除EdgeTunnel脚本记录(env, accountId, scriptName) {
+    if (!env?.KV || typeof env.KV.put !== 'function') return;
+    const normalizedAccountId = String(accountId);
+    const normalizedScriptName = 校验EdgeTunnel脚本名称(scriptName);
+    const records = await 获取EdgeTunnel记录(env);
+    const filtered = records.filter(record => record.accountId !== normalizedAccountId || record.scriptName !== normalizedScriptName);
+    if (filtered.length !== records.length) await env.KV.put(EDGETUNNEL记录KV键, JSON.stringify(filtered));
+}
+
+function 获取EdgeTunnel授权头(account) {
+    if (account.APIToken) return { Authorization: `Bearer ${account.APIToken}` };
+    if (account.Email && account.GlobalAPIKey) return { 'X-AUTH-EMAIL': account.Email, 'X-AUTH-KEY': account.GlobalAPIKey };
+    throw new Error('所选账号缺少 Cloudflare API 凭据');
+}
+
+async function 获取EdgeTunnel账号凭据(accounts, accountId) {
+    const account = accounts.find(item => String(item.ID) === String(accountId));
+    if (!account) throw new Error('未找到所选 Cloudflare 账号');
+    const accountHeaders = 获取EdgeTunnel授权头(account);
+    const cloudflareAccountId = account.AccountID || await 获取Cloudflare账户ID(CF_WORKERS_API, accountHeaders);
+    if (!cloudflareAccountId) throw new Error('无法解析 Cloudflare Account ID');
+    return { account, accountId: cloudflareAccountId, headers: accountHeaders };
+}
+
+async function 解析EdgeTunnelAPI响应(response) {
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data || data.success === false) {
+        const details = Array.isArray(data?.errors) ? data.errors.map(item => item.message || item.code).filter(Boolean).join('; ') : '';
+        const message = details || data?.msg || `Cloudflare API 请求失败 (${response.status})`;
+        const accessHint = /no access to (?:the )?specified resource/i.test(message)
+            ? ' 请确认 Account ID 属于所选凭据可访问的账号；API Token 还需 Workers Scripts: Read 权限，更新或回滚需 Workers Scripts: Edit 权限。'
+            : '';
+        throw new Error(`${message}${accessHint}`);
+    }
+    return data.result;
+}
+
+async function 获取EdgeTunnel脚本列表(accounts, selectedAccountId, env) {
+    const { accountId, headers } = await 获取EdgeTunnel账号凭据(accounts, selectedAccountId);
+    const response = await fetch(`${CF_WORKERS_API}/accounts/${encodeURIComponent(accountId)}/workers/scripts`, { headers });
+    const scripts = await 解析EdgeTunnelAPI响应(response);
+    const records = await 获取EdgeTunnel记录(env);
+    const knownScripts = new Set(records
+        .filter(record => record.accountId === String(selectedAccountId))
+        .map(record => record.scriptName));
+    return {
+        scripts: (Array.isArray(scripts) ? scripts : [])
+            .filter(script => script?.id)
+            .map(script => ({ name: script.id, isEdgeTunnel: knownScripts.has(script.id) }))
+    };
+}
+
+async function 获取EdgeTunnel脚本域名(accounts, selectedAccountId, requestedScriptNames) {
+    const { accountId, headers } = await 获取EdgeTunnel账号凭据(accounts, selectedAccountId);
+    const scriptNames = [...new Set((Array.isArray(requestedScriptNames) ? requestedScriptNames : []).map(校验EdgeTunnel脚本名称))];
+    const domains = new Map(scriptNames.map(scriptName => [scriptName, new Set()]));
+    const addDomain = (scriptName, domain) => {
+        if (domains.has(scriptName) && typeof domain === 'string' && domain) domains.get(scriptName).add(domain);
+    };
+    const 获取分页列表 = async url => {
+        const items = [];
+        let page = 1;
+        let totalPages = 1;
+        do {
+            const separator = url.includes('?') ? '&' : '?';
+            const response = await fetch(`${url}${separator}per_page=100&page=${page}`, { headers });
+            const data = await response.clone().json().catch(() => null);
+            const result = await 解析EdgeTunnelAPI响应(response);
+            if (Array.isArray(result)) items.push(...result);
+            totalPages = Math.max(1, Number(data?.result_info?.total_pages) || 1);
+            page++;
+        } while (page <= totalPages);
+        return items;
+    };
+
+    const [customDomains, zones] = await Promise.all([
+        获取分页列表(`${CF_WORKERS_API}/accounts/${encodeURIComponent(accountId)}/workers/domains`).catch(() => []),
+        获取分页列表(`${CF_WORKERS_API}/zones?account.id=${encodeURIComponent(accountId)}`).catch(() => [])
+    ]);
+    for (const domain of customDomains) addDomain(domain.service, domain.hostname);
+    for (let offset = 0; offset < zones.length; offset += 8) {
+        const routeGroups = await Promise.all(zones.slice(offset, offset + 8).map(zone =>
+            获取分页列表(`${CF_WORKERS_API}/zones/${encodeURIComponent(zone.id)}/workers/routes`).catch(() => [])
+        ));
+        for (const routes of routeGroups) {
+            for (const route of routes) addDomain(route.script, route.pattern);
+        }
+    }
+    return { domains: Object.fromEntries([...domains].map(([scriptName, values]) => [scriptName, [...values]])) };
+}
+
+async function 获取EdgeTunnel脚本设置(accountId, scriptName, headers) {
+    const base = `${CF_WORKERS_API}/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}`;
+    const versionsResponse = await fetch(`${base}/versions?per_page=1`, { headers });
+    const versionsResult = await 解析EdgeTunnelAPI响应(versionsResponse);
+    const latestVersion = versionsResult?.items?.[0];
+    if (!latestVersion?.id) throw new Error('无法读取 Worker 当前版本及 bindings');
+    const versionResponse = await fetch(`${base}/versions/${encodeURIComponent(latestVersion.id)}`, { headers });
+    const version = await 解析EdgeTunnelAPI响应(versionResponse);
+    const scriptSettingsResponse = await fetch(`${base}/script-settings`, { headers });
+    const scriptSettings = await 解析EdgeTunnelAPI响应(scriptSettingsResponse);
+    const resources = version?.resources || {};
+    const runtime = resources.script_runtime || {};
+    return {
+        main_module: runtime.main_module || version?.metadata?.main_module || null,
+        compatibility_date: runtime.compatibility_date,
+        compatibility_flags: runtime.compatibility_flags,
+        usage_model: runtime.usage_model,
+        logpush: scriptSettings?.logpush,
+        tail_consumers: scriptSettings?.tail_consumers,
+        observability: scriptSettings?.observability,
+        bindings: Array.isArray(resources.bindings) ? resources.bindings : []
+    };
+}
+
+async function 获取EdgeTunnel当前脚本(accountId, scriptName, headers, settings) {
+    const response = await fetch(`${CF_WORKERS_API}/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}`, { headers });
+    if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(detail.slice(0, 400) || `读取 Worker 脚本失败 (${response.status})`);
+    }
+    const contentType = response.headers.get('Content-Type') || '';
+    let entrypoint = settings.main_module || 'worker.js';
+    let source;
+    if (/multipart\/(?:form-data|mixed)/i.test(contentType)) {
+        const parts = await response.formData();
+        let part = entrypoint === 'metadata' ? null : parts.get(entrypoint);
+        if (part === null || part === undefined) {
+            const firstPart = Array.from(parts.entries()).find(([name]) => name !== 'metadata');
+            if (firstPart) {
+                entrypoint = firstPart[0];
+                part = firstPart[1];
+            }
+        }
+        if (part) {
+            const blob = typeof part === 'string' ? new Blob([part], { type: 'text/plain' }) : part;
+            source = await blob.text();
+        }
+    } else {
+        source = await response.text();
+    }
+    if (!source) throw new Error('无法读取 Worker 脚本内容');
+    return { source, entrypoint };
+}
+
+async function 获取SHA256(text) {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function 是否EdgeTunnel脚本(source) {
+    const hasVersionMarkers = /(?:const|let|var)\s+Version\s*=/.test(source) && /EDT_版本号/.test(source);
+    const hasSubscriptionMarkers = /Subscription-Userinfo/i.test(source) && /subconverter|订阅转换URL/i.test(source);
+    return hasVersionMarkers && hasSubscriptionMarkers;
+}
+
+async function 获取EdgeTunnel对比(accounts, selectedAccountId, requestedScriptName) {
+    const scriptName = 校验EdgeTunnel脚本名称(requestedScriptName);
+    const { accountId, headers } = await 获取EdgeTunnel账号凭据(accounts, selectedAccountId);
+    const settings = await 获取EdgeTunnel脚本设置(accountId, scriptName, headers);
+    const current = await 获取EdgeTunnel当前脚本(accountId, scriptName, headers, settings);
+    const upstreamResponse = await fetch(EDGETUNNEL上游脚本URL, { headers: { 'Cache-Control': 'no-cache' } });
+    if (!upstreamResponse.ok) throw new Error(`读取 EdgeTunnel 上游失败 (${upstreamResponse.status})`);
+    const upstreamSource = await upstreamResponse.text();
+    const [currentSha256, upstreamSha256] = await Promise.all([获取SHA256(current.source), 获取SHA256(upstreamSource)]);
+    return { accountId, headers, scriptName, settings, current, upstreamSource, currentSha256, upstreamSha256 };
+}
+
+async function 检查EdgeTunnel更新(accounts, selectedAccountId, scriptName, env) {
+    const state = await 获取EdgeTunnel对比(accounts, selectedAccountId, scriptName);
+    const isEdgeTunnel = 是否EdgeTunnel脚本(state.current.source);
+    if (isEdgeTunnel) await 记录EdgeTunnel脚本(env, selectedAccountId, state.scriptName);
+    else await 移除EdgeTunnel脚本记录(env, selectedAccountId, state.scriptName);
+    return {
+        scriptName: state.scriptName,
+        currentSha256: state.currentSha256,
+        upstreamSha256: state.upstreamSha256,
+        isEdgeTunnel,
+        hasUpdate: state.currentSha256 !== state.upstreamSha256
+    };
+}
+
+function 创建EdgeTunnel上传表单(files, entrypoint, currentSettings) {
+    const metadata = { main_module: entrypoint };
+    for (const key of ['compatibility_date', 'compatibility_flags', 'usage_model', 'logpush', 'tail_consumers', 'observability']) {
+        if (currentSettings[key] !== undefined && currentSettings[key] !== null) metadata[key] = currentSettings[key];
+    }
+    const bindingTypes = Array.isArray(currentSettings.bindings)
+        ? [...new Set(currentSettings.bindings.map(binding => binding?.type).filter(Boolean))]
+        : [];
+    if (bindingTypes.length) metadata.keep_bindings = bindingTypes;
+    const form = new FormData();
+    form.set('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+    files.forEach(file => {
+        const content = file.source;
+        const contentType = 判断模块内容类型(file.contentType, content);
+        form.set(file.name, new Blob([content], { type: contentType }), file.name);
+    });
+    return form;
+}
+
+function 判断模块内容类型(原类型, content) {
+    const type = String(原类型 || '');
+    // application/javascript / text/javascript 会被当作 CommonJS，ES Module 必须用 application/javascript+module
+    if (type && !/^(?:application|text)\/javascript$/i.test(type)) return type;
+    if (typeof content === 'string' && /^\s*(?:export\s+(?:default|const|let|var|function|async|class|\{|\*)|\bimport\s)/m.test(content)) {
+        return 'application/javascript+module';
+    }
+    return type || 'application/javascript';
+}
+
+async function 上传EdgeTunnel脚本(accountId, scriptName, headers, files, entrypoint, settings) {
+    const response = await fetch(`${CF_WORKERS_API}/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}`, {
+        method: 'PUT',
+        headers,
+        body: 创建EdgeTunnel上传表单(files, entrypoint, settings)
+    });
+    return await 解析EdgeTunnelAPI响应(response);
+}
+
+async function 更新EdgeTunnel脚本(accounts, selectedAccountId, requestedScriptName, env) {
+    const state = await 获取EdgeTunnel对比(accounts, selectedAccountId, requestedScriptName);
+    if (!是否EdgeTunnel脚本(state.current.source)) {
+        await 移除EdgeTunnel脚本记录(env, selectedAccountId, state.scriptName);
+        throw new Error('此 Worker 不是 EdgeTunnel 脚本，已跳过更新');
+    }
+    await 记录EdgeTunnel脚本(env, selectedAccountId, state.scriptName);
+    if (state.currentSha256 === state.upstreamSha256) return { msg: 'Worker 脚本已是最新，无需更新。', hasUpdate: false };
+    await 上传EdgeTunnel脚本(state.accountId, state.scriptName, state.headers, [{ name: state.current.entrypoint, source: state.upstreamSource }], state.current.entrypoint, state.settings);
+    return { msg: 'EdgeTunnel 已更新；旧版本已由 Cloudflare 保留。', previousSha256: state.currentSha256, upstreamSha256: state.upstreamSha256 };
+}
+
+async function 获取EdgeTunnel历史版本(accounts, selectedAccountId, requestedScriptName) {
+    const scriptName = 校验EdgeTunnel脚本名称(requestedScriptName);
+    const { accountId, headers } = await 获取EdgeTunnel账号凭据(accounts, selectedAccountId);
+    const [versionsResponse, deploymentsResponse] = await Promise.all([
+        fetch(`${CF_WORKERS_API}/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}/versions?per_page=100&deployable=true`, { headers }),
+        fetch(`${CF_WORKERS_API}/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}/deployments?per_page=1`, { headers })
+    ]);
+    const [versionsResult, deploymentsResult] = await Promise.all([
+        解析EdgeTunnelAPI响应(versionsResponse),
+        解析EdgeTunnelAPI响应(deploymentsResponse)
+    ]);
+    const versions = (Array.isArray(versionsResult?.items) ? versionsResult.items : [])
+        .filter(version => version?.id)
+        .sort((first, second) => {
+            const firstTime = Date.parse(first.metadata?.created_on || first.created_on || '') || 0;
+            const secondTime = Date.parse(second.metadata?.created_on || second.created_on || '') || 0;
+            return secondTime - firstTime || (Number(second.number) || 0) - (Number(first.number) || 0);
+        })
+        .map(version => ({
+            id: version.id,
+            number: version.number || null,
+            createdOn: version.metadata?.created_on || version.created_on || null,
+            source: version.metadata?.source || null,
+            author: version.metadata?.author || null
+        }));
+    const activeVersionIds = (deploymentsResult?.deployments?.[0]?.versions || [])
+        .map(version => version.version_id)
+        .filter(Boolean);
+    if (!activeVersionIds.length && versions[0]?.id) activeVersionIds.push(versions[0].id);
+    return { scriptName, currentVersionIds: activeVersionIds, versions };
+}
+
+async function 回滚EdgeTunnel脚本(accounts, selectedAccountId, requestedScriptName, requestedVersionId) {
+    const scriptName = 校验EdgeTunnel脚本名称(requestedScriptName);
+    const versionId = String(requestedVersionId || '');
+    if (!versionId) throw new Error('请选择要部署的历史版本');
+    const { accountId, headers } = await 获取EdgeTunnel账号凭据(accounts, selectedAccountId);
+    const history = await 获取EdgeTunnel历史版本(accounts, selectedAccountId, scriptName);
+    const selectedVersion = history.versions.find(version => version.id === versionId);
+    if (!selectedVersion || history.currentVersionIds.includes(versionId)) throw new Error('所选版本不存在或已经是当前版本');
+    const response = await fetch(`${CF_WORKERS_API}/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}/deployments`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ strategy: 'percentage', versions: [{ version_id: versionId, percentage: 100 }] })
+    });
+    await 解析EdgeTunnelAPI响应(response);
+    const versionLabel = selectedVersion.number ? `#${selectedVersion.number}` : versionId;
+    return { msg: `已通过 Cloudflare deployments 部署历史版本 ${versionLabel}。`, versionId };
+}
 
 ////////////////////////////////功能函数//////////////////////////////////
 const 免费额度 = {
@@ -654,13 +1008,17 @@ async function 发送GraphQL请求(API, headers, query, variables) {
     return account;
 }
 
-async function 获取Cloudflare账户ID(API, headers, Email) {
-    const r = await fetch(`${API}/accounts`, { method: "GET", headers });
-    if (!r.ok) throw new Error(`账户获取失败: ${r.status}`);
-    const d = await r.json();
-    if (!d?.result?.length) throw new Error("未找到账户");
-    const idx = d.result.findIndex(account => account.name?.toLowerCase().startsWith(Email.toLowerCase()));
-    return d.result[idx >= 0 ? idx : 0]?.id;
+async function 获取Cloudflare账户ID(API, headers) {
+    const response = await fetch(`${API}/accounts`, { method: "GET", headers });
+    const data = await response.json().catch(() => null);
+    if (!response.ok || data?.success === false) {
+        const details = Array.isArray(data?.errors) ? data.errors.map(error => error.message || error.code).filter(Boolean).join('; ') : '';
+        throw new Error(details || `账户获取失败: ${response.status}`);
+    }
+    const accounts = Array.isArray(data?.result) ? data.result : [];
+    if (!accounts.length) throw new Error("未找到账户");
+    if (accounts.length > 1) throw new Error("当前凭据可访问多个 Cloudflare 账号，请填写目标账号的 Account ID");
+    return accounts[0]?.id;
 }
 
 async function 查询WorkersPages统计(API, headers, AccountID, 时间窗口) {
@@ -801,7 +1159,7 @@ async function getCloudflareUsage(Email, GlobalAPIKey, AccountID, APIToken) {
         if (!AccountID && (!Email || !GlobalAPIKey)) return fallback;
 
         const hdr = APIToken ? { ...cfg, "Authorization": `Bearer ${APIToken}` } : { ...cfg, "X-AUTH-EMAIL": Email, "X-AUTH-KEY": GlobalAPIKey };
-        if (!AccountID) AccountID = await 获取Cloudflare账户ID(API, hdr, Email);
+        if (!AccountID) AccountID = await 获取Cloudflare账户ID(API, hdr);
 
         const 时间窗口 = 获取统计时间窗口();
         const usage = 创建默认Usage(true, '✅ 成功更新免费额度使用数据');
@@ -1140,6 +1498,280 @@ async function UsagePanel管理面板(TOKEN) {
             box-shadow: 0 4px 12px rgba(239, 68, 68, 0.3);
         }
 
+        .edgetunnel-card {
+            min-width: 0;
+        }
+        .edgetunnel-select-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 1rem;
+            align-items: start;
+        }
+        .edgetunnel-account-list, .edgetunnel-script-list {
+            display: grid;
+            align-content: start;
+            gap: 0.2rem;
+            max-height: 12rem;
+            overflow-y: auto;
+            padding: 0.35rem;
+            border: 1px solid var(--stroke);
+            border-radius: 12px;
+            background: var(--item-bg);
+        }
+        .edgetunnel-check-option, .edgetunnel-script-option {
+            display: flex;
+            align-items: center;
+            gap: 0.6rem;
+            min-width: 0;
+            min-height: 2.65rem;
+            padding: 0.35rem 0.55rem;
+            border: 1px solid var(--stroke);
+            border-radius: 9px;
+            color: var(--text-main);
+            cursor: pointer;
+            transition: background 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+        }
+        .input-group .edgetunnel-check-option, .input-group .edgetunnel-script-option {
+            display: flex;
+            margin-bottom: 0;
+        }
+        .edgetunnel-check-option:hover, .edgetunnel-script-option:hover {
+            background: rgba(99, 102, 241, 0.1);
+            border-color: var(--primary);
+        }
+        .edgetunnel-check-option:has(input:checked), .edgetunnel-script-option:has(input:checked) {
+            background: rgba(99, 102, 241, 0.16);
+            border-color: var(--primary);
+            box-shadow: inset 3px 0 0 var(--primary);
+        }
+        .edgetunnel-check-option input, .edgetunnel-script-option input {
+            flex: 0 0 auto;
+            width: 1rem;
+            height: 1rem;
+            margin: 0;
+            accent-color: var(--primary);
+        }
+        .edgetunnel-card .edgetunnel-check-option input, .edgetunnel-card .edgetunnel-script-option input {
+            flex: 0 0 1rem;
+            width: 1rem;
+            height: 1rem;
+            padding: 0;
+            border: 0;
+            background: transparent;
+        }
+        .edgetunnel-option-text {
+            display: block;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            font-size: 0.85rem;
+            font-weight: 600;
+        }
+        .edgetunnel-option-meta {
+            display: block;
+            margin-top: 0.1rem;
+            color: var(--text-muted);
+            font-size: 0.68rem;
+            font-weight: 400;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .edgetunnel-script-group {
+            display: grid;
+            gap: 0.2rem;
+            padding: 0.2rem;
+        }
+        .edgetunnel-script-group + .edgetunnel-script-group {
+            border-top: 1px solid var(--stroke);
+        }
+        .edgetunnel-script-group-title {
+            padding: 0.35rem 0.5rem;
+            color: var(--text-muted);
+            font-size: 0.76rem;
+            font-weight: 700;
+        }
+        .edgetunnel-known-badge {
+            flex: 0 0 auto;
+            margin-left: auto;
+            padding: 0.2rem 0.45rem;
+            border: 1px solid rgba(16, 185, 129, 0.35);
+            border-radius: 999px;
+            color: #34d399;
+            font-size: 0.68rem;
+            white-space: nowrap;
+        }
+        .edgetunnel-script-actions {
+            display: flex;
+            justify-content: flex-end;
+            margin-bottom: 0.5rem;
+        }
+        .edgetunnel-script-actions .modal-btn {
+            flex: 0 0 auto;
+            padding: 0.5rem 0.8rem;
+            white-space: nowrap;
+        }
+        @media (max-width: 760px) {
+            .edgetunnel-select-grid {
+                grid-template-columns: minmax(0, 1fr);
+            }
+        }
+        .edge-confirm-modal {
+            width: min(92vw, 760px);
+            max-width: 760px;
+            padding: 1.5rem;
+        }
+        .edge-confirm-heading {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 1rem;
+            margin-bottom: 0.45rem;
+        }
+        .edge-confirm-heading h3 {
+            margin-bottom: 0;
+            text-align: left;
+        }
+        .edge-confirm-subtitle {
+            margin-bottom: 1rem;
+            color: var(--text-muted);
+            font-size: 0.82rem;
+            line-height: 1.5;
+        }
+        .edge-confirm-list {
+            display: grid;
+            gap: 0.6rem;
+            max-height: min(52vh, 28rem);
+            overflow-y: auto;
+            padding: 0.2rem;
+        }
+        .edge-confirm-row {
+            display: grid;
+            grid-template-columns: minmax(7rem, 0.85fr) minmax(8rem, 1fr) minmax(10rem, 1.5fr);
+            gap: 0.75rem;
+            align-items: center;
+            padding: 0.75rem 0.85rem;
+            border: 1px solid var(--stroke);
+            border-radius: 13px;
+            background: var(--item-bg);
+        }
+        .edge-confirm-cell {
+            min-width: 0;
+        }
+        .edge-confirm-label {
+            display: block;
+            margin-bottom: 0.2rem;
+            color: var(--text-muted);
+            font-size: 0.68rem;
+            letter-spacing: 0.04em;
+            text-transform: uppercase;
+        }
+        .edge-confirm-value {
+            display: block;
+            overflow-wrap: anywhere;
+            color: var(--text-main);
+            font-size: 0.84rem;
+            line-height: 1.45;
+        }
+        .edge-confirm-domains {
+            color: var(--text-muted);
+        }
+        .edge-rollback-modal {
+            width: min(92vw, 760px);
+            max-width: 760px;
+            padding: 1.5rem;
+        }
+        .edge-rollback-modal h3 {
+            margin-bottom: 0.45rem;
+            text-align: left;
+        }
+        .edge-rollback-subtitle {
+            margin-bottom: 1rem;
+            color: var(--text-muted);
+            font-size: 0.82rem;
+            line-height: 1.5;
+        }
+        .edge-rollback-list {
+            display: grid;
+            gap: 0.6rem;
+            max-height: min(52vh, 28rem);
+            overflow-y: auto;
+            padding: 0.2rem;
+        }
+        .edge-rollback-entry {
+            padding: 0.75rem 0.85rem;
+            border: 1px solid var(--stroke);
+            border-radius: 13px;
+            background: var(--item-bg);
+        }
+        .edge-rollback-entry-header {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+            gap: 0.75rem;
+            margin-bottom: 0.65rem;
+        }
+        .edge-rollback-label {
+            display: block;
+            margin-bottom: 0.2rem;
+            color: var(--text-muted);
+            font-size: 0.68rem;
+            letter-spacing: 0.04em;
+        }
+        .edge-rollback-value {
+            display: block;
+            overflow-wrap: anywhere;
+            color: var(--text-main);
+            font-size: 0.84rem;
+            line-height: 1.45;
+        }
+        .edge-rollback-versions {
+            display: grid;
+            gap: 0.4rem;
+        }
+        .edge-rollback-option {
+            display: flex;
+            align-items: flex-start;
+            gap: 0.55rem;
+            padding: 0.65rem 0.75rem;
+            border: 1px solid var(--stroke);
+            border-radius: 10px;
+            background: var(--input-bg);
+            cursor: pointer;
+        }
+        .edge-rollback-option.selected {
+            border-color: var(--primary);
+        }
+        .edge-rollback-option input {
+            flex: 0 0 auto;
+            margin: 0.2rem 0 0;
+            accent-color: var(--primary);
+        }
+        .edge-rollback-version-text {
+            overflow-wrap: anywhere;
+            color: var(--text-main);
+            font-size: 0.82rem;
+            line-height: 1.45;
+        }
+        .edge-rollback-error {
+            min-height: 1.2em;
+            margin-top: 0.55rem;
+            color: #f87171;
+            font-size: 0.8rem;
+        }
+        @media (max-width: 420px) {
+            .edge-rollback-modal {
+                padding: 1.25rem;
+            }
+            .edge-rollback-entry-header {
+                grid-template-columns: minmax(0, 1fr);
+                gap: 0.4rem;
+            }
+            .edge-confirm-row {
+                grid-template-columns: 1fr;
+                gap: 0.5rem;
+            }
+        }
         /* Modal Styles */
         .modal-overlay {
             position: fixed;
@@ -1237,6 +1869,10 @@ async function UsagePanel管理面板(TOKEN) {
             .summary-card {
                 position: sticky;
                 top: 1.5rem;
+            }
+
+            .edgetunnel-card {
+                grid-column: 2;
             }
         }
 
@@ -1485,6 +2121,7 @@ async function UsagePanel管理面板(TOKEN) {
             .modal {
                 padding: 1.25rem;
             }
+
         }
     </style>
 </head>
@@ -1523,6 +2160,36 @@ async function UsagePanel管理面板(TOKEN) {
             </div>
         </div>
 
+        <section class="glass-card edgetunnel-card" aria-labelledby="edgetunnel-heading">
+            <div class="module-header">
+                <h2 id="edgetunnel-heading">🧰 EdgeTunnel 脚本更新</h2>
+            </div>
+            <div class="edgetunnel-select-grid">
+                <div class="input-group">
+                    <label>Cloudflare 账号（可多选）</label>
+                    <div id="edgetunnel-account-list" class="edgetunnel-account-list" role="group" aria-label="选择 Cloudflare 账号">
+                        <div class="account-id">正在加载账号…</div>
+                    </div>
+                </div>
+                <div class="input-group">
+                    <label>EdgeTunnel Worker 脚本（可多选用于检查、更新或回滚）</label>
+                    <div class="edgetunnel-script-actions">
+                        <button type="button" class="modal-btn confirm" onclick="selectRecognizedEdgeTunnels()">一键勾选已识别</button>
+                    </div>
+                    <div id="edgetunnel-script-list" class="edgetunnel-script-list" role="group" aria-label="选择 EdgeTunnel Worker 脚本（可多选）">
+                        <div class="account-id">请先选择账号</div>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-actions" style="justify-content: flex-start; flex-wrap: wrap; margin-top: 1rem;">
+                <button class="modal-btn confirm" onclick="checkEdgeTunnelUpdate()">检查更新</button>
+                <button class="modal-btn confirm" onclick="updateEdgeTunnel()">立即更新</button>
+                <button class="modal-btn confirm" style="white-space: nowrap;" onclick="updateAllEdgeTunnels()">一键更新全部</button>
+                <button class="modal-btn cancel" style="white-space: nowrap; background: var(--input-bg); border: 1px solid var(--stroke);" onclick="rollbackEdgeTunnel()">回滚到历史版本</button>
+            </div>
+            <div class="account-id" id="edgetunnel-status" role="status" aria-live="polite" style="margin-top: 1rem; overflow-wrap: anywhere; white-space: pre-wrap;">选择账号和脚本后可检查上游版本。更新需要该账号的 Cloudflare API 凭据具备 Workers Scripts Read/Write 权限。</div>
+        </section>
+
         <div class="footer">
             由 <a href="https://github.com/cmliu/CF-Workers-UsagePanel" target="_blank" rel="noopener" class="footer">CF-Workers-UsagePanel</a> 强力驱动
         </div>
@@ -1555,6 +2222,10 @@ async function UsagePanel管理面板(TOKEN) {
             </div>
             <div id="globalFields" style="display: none;">
                 <div class="input-group">
+                    <label>Account ID（多个账号时必填）</label>
+                    <input type="text" id="newGlobalAccountID" placeholder="只有一个可访问账号时可留空">
+                </div>
+                <div class="input-group">
                     <label>Email</label>
                     <input type="email" id="newEmail" placeholder="您的 Cloudflare 账号邮箱">
                 </div>
@@ -1570,10 +2241,42 @@ async function UsagePanel管理面板(TOKEN) {
         </div>
     </div>
 
+    <div class="modal-overlay" id="edgeTunnelConfirmModal" aria-hidden="true">
+        <div class="modal edge-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="edge-confirm-title">
+            <div class="edge-confirm-heading">
+                <h3 id="edge-confirm-title">🚀 确认更新 EdgeTunnel</h3>
+            </div>
+            <div class="edge-confirm-subtitle" id="edge-confirm-subtitle">以下勾选脚本将依次更新，确认后将保留 Cloudflare 历史版本并开始更新。</div>
+            <div id="edge-confirm-list" class="edge-confirm-list"></div>
+            <div class="modal-actions">
+                <button class="modal-btn cancel" id="edge-confirm-cancel">取消</button>
+                <button class="modal-btn confirm" id="edge-confirm-submit">确认更新</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal-overlay" id="edgeTunnelRollbackModal" aria-hidden="true">
+        <div class="modal edge-rollback-modal" role="dialog" aria-modal="true" aria-labelledby="edge-rollback-title" aria-describedby="edge-rollback-subtitle">
+            <h3 id="edge-rollback-title">↩️ 选择 EdgeTunnel 历史版本</h3>
+            <div class="edge-rollback-subtitle" id="edge-rollback-subtitle">选择要回滚的脚本及目标历史版本，点击确认后开始回滚。</div>
+            <div id="edge-rollback-list" class="edge-rollback-list"></div>
+            <div id="edge-rollback-error" class="edge-rollback-error" role="alert"></div>
+            <div class="modal-actions">
+                <button type="button" class="modal-btn cancel" id="edge-rollback-cancel">取消</button>
+                <button type="button" class="modal-btn confirm" id="edge-rollback-submit">确认回滚</button>
+            </div>
+        </div>
+    </div>
+
     <div class="toast" id="toast"></div>
 
     <script>
         const TOKEN = '${TOKEN}';
+        let edgeTunnelAccounts = [];
+        let edgeTunnelScriptsByAccount = new Map();
+        const edgeTunnelCheckedScriptKeys = new Set();
+        let edgeTunnelConfirmKeyHandler = null;
+        let edgeTunnelRollbackKeyHandler = null;
 
         function initTheme() {
             const savedTheme = localStorage.getItem('theme');
@@ -1885,6 +2588,7 @@ async function UsagePanel管理面板(TOKEN) {
             try {
                 const res = await fetch('./admin/config.json?t=' + Date.now());
                 const data = await res.json();
+                populateEdgeTunnelAccounts(data);
                 
                 if (data.length === 0) {
                     container.innerHTML = '<div style="text-align: center; color: var(--text-muted); padding: 2rem;">暂无账号，请点击上方按钮添加</div>';
@@ -1933,6 +2637,609 @@ async function UsagePanel管理面板(TOKEN) {
             }
         }
 
+        function populateEdgeTunnelAccounts(accounts) {
+            const container = document.getElementById('edgetunnel-account-list');
+            if (!container) return;
+            const selected = new Set(getSelectedEdgeTunnelAccountIds());
+            edgeTunnelAccounts = Array.isArray(accounts) ? accounts : [];
+            if (!selected.size && edgeTunnelAccounts.length) selected.add(String(edgeTunnelAccounts[0].ID));
+            container.replaceChildren();
+            if (!edgeTunnelAccounts.length) {
+                const empty = document.createElement('div');
+                empty.className = 'account-id';
+                empty.textContent = '暂无可用账号，请先添加 Cloudflare 账号';
+                container.append(empty);
+                renderEdgeTunnelScripts([]);
+                return;
+            }
+            edgeTunnelAccounts.forEach(account => {
+                const option = document.createElement('label');
+                option.className = 'edgetunnel-check-option';
+                const checkbox = document.createElement('input');
+                checkbox.type = 'checkbox';
+                checkbox.value = String(account.ID);
+                checkbox.checked = selected.has(String(account.ID));
+                checkbox.addEventListener('change', loadEdgeTunnelScripts);
+                const text = document.createElement('span');
+                text.className = 'edgetunnel-option-text';
+                text.textContent = account.Name || '未命名账号';
+                const meta = document.createElement('span');
+                meta.className = 'edgetunnel-option-meta';
+                meta.textContent = account.AccountID || account.Email || '未设置账户标识';
+                text.append(meta);
+                option.append(checkbox, text);
+                container.append(option);
+            });
+            loadEdgeTunnelScripts();
+        }
+
+        function getSelectedEdgeTunnelAccountIds() {
+            return Array.from(document.querySelectorAll('#edgetunnel-account-list input[type=checkbox]:checked')).map(input => input.value);
+        }
+
+        function getEdgeTunnelAccountName(accountId) {
+            const account = edgeTunnelAccounts.find(item => String(item.ID) === String(accountId));
+            return account?.Name || '未命名账号';
+        }
+
+        async function edgeTunnelRequest(action, payload) {
+            const response = await fetch('./api/edgetunnel/' + action, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const data = await response.json();
+            if (!response.ok || !data.success) throw new Error(data.msg || '请求失败');
+            return data;
+        }
+
+        function getCheckedEdgeTunnelEntries() {
+            return Array.from(document.querySelectorAll('#edgetunnel-script-list input[type=checkbox]:checked'))
+                .map(input => ({
+                    accountId: input.dataset.accountId,
+                    scriptName: input.dataset.scriptName,
+                    accountName: getEdgeTunnelAccountName(input.dataset.accountId)
+                }))
+                .filter(entry => entry.accountId && entry.scriptName);
+        }
+
+        function selectRecognizedEdgeTunnels() {
+            edgeTunnelCheckedScriptKeys.clear();
+            edgeTunnelScriptsByAccount.forEach((scripts, accountId) => {
+                scripts.forEach(script => {
+                    if (script.isEdgeTunnel) edgeTunnelCheckedScriptKeys.add(String(accountId) + ':' + script.name);
+                });
+            });
+            document.querySelectorAll('#edgetunnel-script-list input[type=checkbox]').forEach(input => {
+                input.checked = edgeTunnelCheckedScriptKeys.has(input.dataset.accountId + ':' + input.dataset.scriptName);
+            });
+            showToast('✅ 已勾选 ' + edgeTunnelCheckedScriptKeys.size + ' 个已识别 EdgeTunnel 脚本');
+        }
+
+        async function loadEdgeTunnelScripts() {
+            const accountIds = getSelectedEdgeTunnelAccountIds();
+            const status = document.getElementById('edgetunnel-status');
+            const requestId = (window.edgeTunnelScriptsRequestId || 0) + 1;
+            window.edgeTunnelScriptsRequestId = requestId;
+            edgeTunnelScriptsByAccount = new Map();
+            renderEdgeTunnelScripts(accountIds, true);
+            if (!accountIds.length) {
+                renderEdgeTunnelScripts([]);
+                status.textContent = '请先勾选至少一个 Cloudflare 账号。';
+                return;
+            }
+            try {
+                const responses = await Promise.all(accountIds.map(async accountId => ({
+                    accountId,
+                    data: await edgeTunnelRequest('scripts', { accountId })
+                })));
+                if (window.edgeTunnelScriptsRequestId !== requestId) return;
+                edgeTunnelScriptsByAccount = new Map(responses.map(item => [String(item.accountId), Array.isArray(item.data.scripts) ? item.data.scripts : []]));
+                renderEdgeTunnelScripts(accountIds);
+                const total = responses.reduce((sum, item) => sum + (Array.isArray(item.data.scripts) ? item.data.scripts.length : 0), 0);
+                const known = responses.reduce((sum, item) => sum + (Array.isArray(item.data.scripts) ? item.data.scripts.filter(script => script.isEdgeTunnel).length : 0), 0);
+                status.textContent = '已加载 ' + accountIds.length + ' 个账号、' + total + ' 个 Worker 脚本；面板已识别 ' + known + ' 个 EdgeTunnel 脚本。';
+            } catch (error) {
+                if (window.edgeTunnelScriptsRequestId !== requestId) return;
+                renderEdgeTunnelScripts([], false, '脚本加载失败');
+                status.textContent = error.message;
+            }
+        }
+
+        function renderEdgeTunnelScripts(accountIds, loading = false, emptyMessage = '暂无 Worker 脚本') {
+            const container = document.getElementById('edgetunnel-script-list');
+            if (!container) return;
+            container.replaceChildren();
+            if (loading) {
+                const loadingText = document.createElement('div');
+                loadingText.className = 'account-id';
+                loadingText.textContent = '正在加载脚本…';
+                container.append(loadingText);
+                return;
+            }
+            if (!accountIds.length) {
+                const empty = document.createElement('div');
+                empty.className = 'account-id';
+                empty.textContent = emptyMessage === '暂无 Worker 脚本' ? '请先选择账号' : emptyMessage;
+                container.append(empty);
+                return;
+            }
+            let renderedScripts = 0;
+            accountIds.forEach(accountId => {
+                const group = document.createElement('div');
+                group.className = 'edgetunnel-script-group';
+                const title = document.createElement('div');
+                title.className = 'edgetunnel-script-group-title';
+                title.textContent = getEdgeTunnelAccountName(accountId);
+                group.append(title);
+                const scripts = edgeTunnelScriptsByAccount.get(String(accountId)) || [];
+                if (!scripts.length) {
+                    const empty = document.createElement('div');
+                    empty.className = 'account-id';
+                    empty.textContent = '该账号没有 Worker 脚本';
+                    group.append(empty);
+                } else {
+                    scripts.forEach(script => {
+                        const option = document.createElement('label');
+                        option.className = 'edgetunnel-script-option';
+                        const checkbox = document.createElement('input');
+                        checkbox.type = 'checkbox';
+                        checkbox.dataset.accountId = String(accountId);
+                        checkbox.dataset.scriptName = script.name;
+                        const scriptKey = String(accountId) + ':' + script.name;
+                        checkbox.checked = edgeTunnelCheckedScriptKeys.has(scriptKey);
+                        checkbox.addEventListener('change', () => {
+                            if (checkbox.checked) edgeTunnelCheckedScriptKeys.add(scriptKey);
+                            else edgeTunnelCheckedScriptKeys.delete(scriptKey);
+                        });
+                        const text = document.createElement('span');
+                        text.className = 'edgetunnel-option-text';
+                        text.textContent = script.name;
+                        option.append(checkbox, text);
+                        if (script.isEdgeTunnel) {
+                            const badge = document.createElement('span');
+                            badge.className = 'edgetunnel-known-badge';
+                            badge.textContent = '已识别';
+                            option.append(badge);
+                        }
+                        group.append(option);
+                        renderedScripts++;
+                    });
+                }
+                container.append(group);
+            });
+            if (!renderedScripts) {
+                container.replaceChildren();
+                const empty = document.createElement('div');
+                empty.className = 'account-id';
+                empty.textContent = emptyMessage;
+                container.append(empty);
+            }
+        }
+
+        function getSelectedEdgeTunnelEntries() {
+            const entries = [];
+            const seen = new Set();
+            getSelectedEdgeTunnelAccountIds().forEach(accountId => {
+                const scripts = edgeTunnelScriptsByAccount.get(String(accountId)) || [];
+                scripts.forEach(script => {
+                    const key = String(accountId) + ':' + script.name;
+                    if (seen.has(key)) return;
+                    seen.add(key);
+                    entries.push({ accountId: String(accountId), scriptName: script.name, accountName: getEdgeTunnelAccountName(accountId) });
+                });
+            });
+            return entries;
+        }
+
+        async function getEdgeTunnelDomains(entries) {
+            const grouped = new Map();
+            entries.forEach(entry => {
+                if (!grouped.has(entry.accountId)) grouped.set(entry.accountId, new Set());
+                grouped.get(entry.accountId).add(entry.scriptName);
+            });
+            const domains = new Map();
+            await Promise.all([...grouped].map(async ([accountId, scriptNames]) => {
+                try {
+                    const data = await edgeTunnelRequest('domains', { accountId, scriptNames: [...scriptNames] });
+                    Object.entries(data.domains || {}).forEach(([scriptName, values]) => {
+                        domains.set(accountId + ':' + scriptName, Array.isArray(values) ? values : []);
+                    });
+                } catch {
+                    scriptNames.forEach(scriptName => domains.set(accountId + ':' + scriptName, ['读取失败']));
+                }
+            }));
+            return domains;
+        }
+
+        function showEdgeTunnelConfirmDialog(items) {
+            const overlay = document.getElementById('edgeTunnelConfirmModal');
+            const list = document.getElementById('edge-confirm-list');
+            const cancel = document.getElementById('edge-confirm-cancel');
+            const submit = document.getElementById('edge-confirm-submit');
+            list.replaceChildren();
+            items.forEach(item => {
+                const row = document.createElement('div');
+                row.className = 'edge-confirm-row';
+                const fields = [['脚本名', item.scriptName, ''], ['账号', item.accountName, ''], ['绑定域名', item.domains.length ? item.domains.join('、') : '无绑定域名', 'edge-confirm-domains']];
+                fields.forEach(([label, value, valueClass]) => {
+                    const cell = document.createElement('div');
+                    cell.className = 'edge-confirm-cell';
+                    const labelNode = document.createElement('span');
+                    labelNode.className = 'edge-confirm-label';
+                    labelNode.textContent = label;
+                    const valueNode = document.createElement('span');
+                    valueNode.className = 'edge-confirm-value' + (valueClass ? ' ' + valueClass : '');
+                    valueNode.textContent = value;
+                    cell.append(labelNode, valueNode);
+                    row.append(cell);
+                });
+                list.append(row);
+            });
+            overlay.classList.add('active');
+            overlay.setAttribute('aria-hidden', 'false');
+            return new Promise(resolve => {
+                const finish = confirmed => {
+                    overlay.classList.remove('active');
+                    overlay.setAttribute('aria-hidden', 'true');
+                    cancel.removeEventListener('click', cancelHandler);
+                    submit.removeEventListener('click', submitHandler);
+                    overlay.removeEventListener('click', overlayHandler);
+                    if (edgeTunnelConfirmKeyHandler) document.removeEventListener('keydown', edgeTunnelConfirmKeyHandler);
+                    edgeTunnelConfirmKeyHandler = null;
+                    resolve(confirmed);
+                };
+                const cancelHandler = () => finish(false);
+                const submitHandler = () => finish(true);
+                const overlayHandler = event => {
+                    if (event.target === overlay) finish(false);
+                };
+                edgeTunnelConfirmKeyHandler = event => {
+                    if (event.key === 'Escape') finish(false);
+                };
+                cancel.addEventListener('click', cancelHandler);
+                submit.addEventListener('click', submitHandler);
+                overlay.addEventListener('click', overlayHandler);
+                document.addEventListener('keydown', edgeTunnelConfirmKeyHandler);
+            });
+        }
+
+        function formatEdgeTunnelVersion(version) {
+            const number = version.number ? '#' + version.number : version.id;
+            const date = version.createdOn ? new Date(version.createdOn).toLocaleString() : '时间未知';
+            return number + ' · ' + date + (version.source ? ' · ' + version.source : '');
+        }
+
+        function showEdgeTunnelRollbackPicker(entries) {
+            const overlay = document.getElementById('edgeTunnelRollbackModal');
+            const list = document.getElementById('edge-rollback-list');
+            const errorMessage = document.getElementById('edge-rollback-error');
+            const cancel = document.getElementById('edge-rollback-cancel');
+            const submit = document.getElementById('edge-rollback-submit');
+            const selectedVersions = new Map();
+            list.replaceChildren();
+            errorMessage.textContent = '';
+            entries.forEach(entry => {
+                const card = document.createElement('div');
+                card.className = 'edge-rollback-entry';
+                const header = document.createElement('div');
+                header.className = 'edge-rollback-entry-header';
+                [['账号', entry.accountName], ['脚本名', entry.scriptName]].forEach(([label, value]) => {
+                    const field = document.createElement('div');
+                    const labelNode = document.createElement('span');
+                    labelNode.className = 'edge-rollback-label';
+                    labelNode.textContent = label;
+                    const valueNode = document.createElement('span');
+                    valueNode.className = 'edge-rollback-value';
+                    valueNode.textContent = value;
+                    field.append(labelNode, valueNode);
+                    header.append(field);
+                });
+                card.append(header);
+                const versions = document.createElement('div');
+                versions.className = 'edge-rollback-versions';
+                versions.setAttribute('role', 'radiogroup');
+                versions.setAttribute('aria-label', entry.accountName + ' / ' + entry.scriptName + ' 历史版本');
+                if (!entry.versions.length) {
+                    const empty = document.createElement('div');
+                    empty.className = 'edge-rollback-version-text';
+                    empty.textContent = '没有可回滚的历史版本';
+                    versions.append(empty);
+                } else {
+                    entry.versions.forEach((version, versionIndex) => {
+                        const option = document.createElement('label');
+                        option.className = 'edge-rollback-option';
+                        const radio = document.createElement('input');
+                        radio.type = 'radio';
+                        radio.name = 'edgeRollbackVersion' + entry.index;
+                        radio.value = version.id;
+                        radio.addEventListener('change', () => {
+                            selectedVersions.set(entry.index, { ...entry, version });
+                            versions.querySelectorAll('.edge-rollback-option.selected').forEach(selected => selected.classList.remove('selected'));
+                            option.classList.add('selected');
+                            errorMessage.textContent = '';
+                        });
+                        const text = document.createElement('span');
+                        text.className = 'edge-rollback-version-text';
+                        text.textContent = (versionIndex + 1) + '. ' + formatEdgeTunnelVersion(version);
+                        option.append(radio, text);
+                        versions.append(option);
+                    });
+                }
+                card.append(versions);
+                list.append(card);
+            });
+            overlay.classList.add('active');
+            overlay.setAttribute('aria-hidden', 'false');
+            return new Promise(resolve => {
+                const finish = plans => {
+                    overlay.classList.remove('active');
+                    overlay.setAttribute('aria-hidden', 'true');
+                    cancel.removeEventListener('click', cancelHandler);
+                    submit.removeEventListener('click', submitHandler);
+                    overlay.removeEventListener('click', overlayHandler);
+                    if (edgeTunnelRollbackKeyHandler) document.removeEventListener('keydown', edgeTunnelRollbackKeyHandler);
+                    edgeTunnelRollbackKeyHandler = null;
+                    resolve(plans);
+                };
+                const cancelHandler = () => finish(null);
+                const submitHandler = () => {
+                    if (!selectedVersions.size) {
+                        errorMessage.textContent = '请至少选择一个要回滚的历史版本';
+                        return;
+                    }
+                    finish([...selectedVersions.values()]);
+                };
+                const overlayHandler = event => {
+                    if (event.target === overlay) finish(null);
+                };
+                edgeTunnelRollbackKeyHandler = event => {
+                    if (event.key === 'Escape') finish(null);
+                };
+                cancel.addEventListener('click', cancelHandler);
+                submit.addEventListener('click', submitHandler);
+                overlay.addEventListener('click', overlayHandler);
+                document.addEventListener('keydown', edgeTunnelRollbackKeyHandler);
+            });
+        }
+
+        async function checkEdgeTunnelUpdate() {
+            const status = document.getElementById('edgetunnel-status');
+            try {
+                const entries = getCheckedEdgeTunnelEntries();
+                if (!entries.length) throw new Error('请先勾选至少一个 Worker 脚本');
+                const results = [];
+                let skippedCount = 0;
+                let failedCount = 0;
+                for (let index = 0; index < entries.length; index++) {
+                    const entry = entries[index];
+                    const label = entry.accountName + ' / ' + entry.scriptName;
+                    status.textContent = results.concat('[' + (index + 1) + '/' + entries.length + '] ' + label + '：正在读取上游和当前脚本 SHA-256…').join('\\n');
+                    try {
+                        const data = await edgeTunnelRequest('check', entry);
+                        if (!data.isEdgeTunnel) {
+                            skippedCount++;
+                            results.push('[' + (index + 1) + '/' + entries.length + '] ' + label + '：跳过（非 EdgeTunnel Worker）');
+                        } else {
+                            results.push('[' + (index + 1) + '/' + entries.length + '] ' + label + '：' + (data.hasUpdate ? '发现更新' : '已是最新') + ' · 当前 SHA-256: ' + data.currentSha256 + ' · 上游 SHA-256: ' + data.upstreamSha256);
+                        }
+                    } catch (error) {
+                        failedCount++;
+                        results.push('[' + (index + 1) + '/' + entries.length + '] ' + label + '：失败 - ' + error.message);
+                    }
+                    status.textContent = results.join('\\n');
+                }
+                const summary = '检查完成：发现结果 ' + (entries.length - skippedCount - failedCount) + ' 个，跳过 ' + skippedCount + ' 个非 EdgeTunnel Worker，失败 ' + failedCount + ' 个，共 ' + entries.length + ' 个。';
+                status.textContent = summary + '\\n' + results.join('\\n');
+                showToast(failedCount ? '⚠️ ' + summary : '✅ ' + summary);
+            } catch (error) {
+                status.textContent = error.message;
+                showToast('❌ ' + error.message);
+            }
+        }
+
+        async function updateEdgeTunnel() {
+            const status = document.getElementById('edgetunnel-status');
+            try {
+                const entries = getCheckedEdgeTunnelEntries();
+                if (!entries.length) throw new Error('请先勾选至少一个 Worker 脚本');
+                const domainMap = await getEdgeTunnelDomains(entries);
+                const confirmationItems = entries.map(entry => ({
+                    ...entry,
+                    domains: domainMap.get(entry.accountId + ':' + entry.scriptName) || []
+                }));
+                const confirmed = await showEdgeTunnelConfirmDialog(confirmationItems);
+                if (!confirmed) return;
+                const results = [];
+                let updatedCount = 0;
+                let latestCount = 0;
+                let failedCount = 0;
+                for (let index = 0; index < entries.length; index++) {
+                    const entry = entries[index];
+                    const label = entry.accountName + ' / ' + entry.scriptName;
+                    status.textContent = results.concat('[' + (index + 1) + '/' + entries.length + '] ' + label + '：正在更新…').join('\\n');
+                    try {
+                        const data = await edgeTunnelRequest('update', entry);
+                        if (data.hasUpdate === false) {
+                            latestCount++;
+                            results.push('[' + (index + 1) + '/' + entries.length + '] ' + label + '：已是最新');
+                        } else {
+                            updatedCount++;
+                            results.push('[' + (index + 1) + '/' + entries.length + '] ' + label + '：已更新');
+                        }
+                    } catch (error) {
+                        failedCount++;
+                        results.push('[' + (index + 1) + '/' + entries.length + '] ' + label + '：失败 - ' + error.message);
+                    }
+                    status.textContent = results.join('\\n');
+                }
+                const summary = '更新完成：更新 ' + updatedCount + ' 个，已是最新 ' + latestCount + ' 个，失败 ' + failedCount + ' 个，共 ' + entries.length + ' 个。';
+                status.textContent = summary + '\\n' + results.join('\\n');
+                showToast(failedCount ? '⚠️ ' + summary : '✅ ' + summary);
+            } catch (error) {
+                status.textContent = error.message;
+                showToast('❌ ' + error.message);
+            }
+        }
+
+        async function updateAllEdgeTunnels() {
+            const status = document.getElementById('edgetunnel-status');
+            try {
+                const entries = getSelectedEdgeTunnelEntries();
+                if (!getSelectedEdgeTunnelAccountIds().length) throw new Error('请先勾选至少一个 Cloudflare 账号');
+                if (!entries.length) throw new Error('所选账号没有 Worker 脚本');
+
+                const results = [];
+                const skippedNames = [];
+                const pendingScripts = [];
+                let updatedCount = 0;
+                let failedCount = 0;
+                for (let index = 0; index < entries.length; index++) {
+                    const entry = entries[index];
+                    const progress = '[' + (index + 1) + '/' + entries.length + '] ' + entry.accountName + ' / ' + entry.scriptName + '：正在检查上游 SHA-256…';
+                    status.textContent = results.concat(progress).join('\\n');
+                    try {
+                        const check = await edgeTunnelRequest('check', entry);
+                        if (!check.isEdgeTunnel) {
+                            skippedNames.push(entry.accountName + ' / ' + entry.scriptName);
+                            results.push('[' + (index + 1) + '/' + entries.length + '] ' + entry.accountName + ' / ' + entry.scriptName + '：跳过（非 EdgeTunnel Worker）');
+                        } else if (!check.hasUpdate) {
+                            results.push('[' + (index + 1) + '/' + entries.length + '] ' + entry.accountName + ' / ' + entry.scriptName + '：已是最新');
+                        } else {
+                            pendingScripts.push({ ...entry, index, resultIndex: results.length });
+                            results.push('[' + (index + 1) + '/' + entries.length + '] ' + entry.accountName + ' / ' + entry.scriptName + '：待确认更新');
+                        }
+                    } catch (error) {
+                        failedCount++;
+                        results.push('[' + (index + 1) + '/' + entries.length + '] ' + entry.accountName + ' / ' + entry.scriptName + '：失败 - ' + error.message);
+                    }
+                    status.textContent = results.join('\\n');
+                }
+
+                if (pendingScripts.length) {
+                    const domainsByScript = await getEdgeTunnelDomains(pendingScripts);
+                    const confirmationItems = pendingScripts.map(item => ({
+                        ...item,
+                        domains: domainsByScript.get(item.accountId + ':' + item.scriptName) || []
+                    }));
+                    if (!await showEdgeTunnelConfirmDialog(confirmationItems)) {
+                        pendingScripts.forEach(item => {
+                            results[item.resultIndex] = '[' + (item.index + 1) + '/' + entries.length + '] ' + item.accountName + ' / ' + item.scriptName + '：已取消';
+                        });
+                        status.textContent = '已取消批量更新，未执行任何更改。\\n' + results.join('\\n');
+                        showToast('已取消批量更新');
+                        return;
+                    }
+
+                    for (const item of pendingScripts) {
+                        const { accountId, accountName, scriptName, index, resultIndex } = item;
+                        status.textContent = results.concat('[' + (index + 1) + '/' + entries.length + '] ' + accountName + ' / ' + scriptName + '：正在更新…').join('\\n');
+                        try {
+                            const data = await edgeTunnelRequest('update', { accountId, scriptName });
+                            if (data.hasUpdate === false) {
+                                results[resultIndex] = '[' + (index + 1) + '/' + entries.length + '] ' + accountName + ' / ' + scriptName + '：已是最新';
+                            } else {
+                                updatedCount++;
+                                results[resultIndex] = '[' + (index + 1) + '/' + entries.length + '] ' + accountName + ' / ' + scriptName + '：已更新';
+                            }
+                        } catch (error) {
+                            failedCount++;
+                            results[resultIndex] = '[' + (index + 1) + '/' + entries.length + '] ' + accountName + ' / ' + scriptName + '：失败 - ' + error.message;
+                        }
+                        status.textContent = results.join('\\n');
+                    }
+                }
+
+                const summary = '批量检查完成：更新 ' + updatedCount + ' 个，跳过 ' + skippedNames.length + ' 个非 EdgeTunnel Worker，失败 ' + failedCount + ' 个，共 ' + entries.length + ' 个。';
+                status.textContent = summary + '\\n跳过名单：' + (skippedNames.length ? skippedNames.join('、') : '无') + '\\n' + results.join('\\n');
+                showToast(failedCount ? '⚠️ ' + summary : '✅ ' + summary);
+            } catch (error) {
+                status.textContent = error.message;
+                showToast('❌ ' + error.message);
+            }
+        }
+
+        async function rollbackEdgeTunnel() {
+            const status = document.getElementById('edgetunnel-status');
+            try {
+                const entries = getCheckedEdgeTunnelEntries();
+                if (!entries.length) throw new Error('请先勾选至少一个 Worker 脚本');
+                const results = new Array(entries.length);
+                const versionEntries = [];
+                let rolledBackCount = 0;
+                let skippedCount = 0;
+                let failedCount = 0;
+                for (let index = 0; index < entries.length; index++) {
+                    const entry = entries[index];
+                    const label = entry.accountName + ' / ' + entry.scriptName;
+                    status.textContent = results.filter(Boolean).concat('[' + (index + 1) + '/' + entries.length + '] ' + label + '：正在读取 Cloudflare 历史版本…').join(String.fromCharCode(10));
+                    try {
+                        const history = await edgeTunnelRequest('versions', entry);
+                        const versions = history.versions.filter(version => !history.currentVersionIds.includes(version.id));
+                        if (!versions.length) {
+                            skippedCount++;
+                            results[index] = '[' + (index + 1) + '/' + entries.length + '] ' + label + '：跳过（没有可回滚的历史版本）';
+                            continue;
+                        }
+                        versionEntries.push({ ...entry, versions, index });
+                        results[index] = '[' + (index + 1) + '/' + entries.length + '] ' + label + '：待选择历史版本';
+                    } catch (error) {
+                        failedCount++;
+                        results[index] = '[' + (index + 1) + '/' + entries.length + '] ' + label + '：失败 - ' + error.message;
+                    }
+                    status.textContent = results.filter(Boolean).join(String.fromCharCode(10));
+                }
+
+                const selectedVersions = versionEntries.length ? await showEdgeTunnelRollbackPicker(versionEntries) : [];
+                if (selectedVersions === null) {
+                    status.textContent = '已取消回滚，未执行任何更改。' + String.fromCharCode(10) + results.filter(Boolean).join(String.fromCharCode(10));
+                    showToast('已取消回滚');
+                    return;
+                }
+                const selectedIndices = new Set(selectedVersions.map(item => item.index));
+                selectedVersions.forEach(item => {
+                    results[item.index] = '[' + (item.index + 1) + '/' + entries.length + '] ' + item.accountName + ' / ' + item.scriptName + '：待回滚';
+                });
+                versionEntries.forEach(item => {
+                    if (selectedIndices.has(item.index)) return;
+                    skippedCount++;
+                    results[item.index] = '[' + (item.index + 1) + '/' + entries.length + '] ' + item.accountName + ' / ' + item.scriptName + '：跳过（未选择历史版本）';
+                });
+                const rollbackPlans = selectedVersions.map(item => ({
+                    ...item,
+                    versionId: item.version.id,
+                    targetVersion: formatEdgeTunnelVersion(item.version)
+                }));
+
+                if (rollbackPlans.length) {
+                    for (const plan of rollbackPlans) {
+                        const label = plan.accountName + ' / ' + plan.scriptName;
+                        status.textContent = results.filter(Boolean).concat('[' + (plan.index + 1) + '/' + entries.length + '] ' + label + '：正在通过 Cloudflare deployments 回滚…').join(String.fromCharCode(10));
+                        try {
+                            const data = await edgeTunnelRequest('rollback', {
+                                accountId: plan.accountId,
+                                scriptName: plan.scriptName,
+                                versionId: plan.versionId
+                            });
+                            rolledBackCount++;
+                            results[plan.index] = '[' + (plan.index + 1) + '/' + entries.length + '] ' + label + '：' + data.msg;
+                        } catch (error) {
+                            failedCount++;
+                            results[plan.index] = '[' + (plan.index + 1) + '/' + entries.length + '] ' + label + '：失败 - ' + error.message;
+                        }
+                        status.textContent = results.filter(Boolean).join(String.fromCharCode(10));
+                    }
+                }
+
+                const summary = '回滚完成：回滚 ' + rolledBackCount + ' 个，跳过 ' + skippedCount + ' 个，失败 ' + failedCount + ' 个，共选择 ' + entries.length + ' 个。';
+                status.textContent = summary + String.fromCharCode(10) + results.filter(Boolean).join(String.fromCharCode(10));
+                showToast(failedCount ? '⚠️ ' + summary : '✅ ' + summary);
+            } catch (error) {
+                status.textContent = error.message;
+                showToast('❌ ' + error.message);
+            }
+        }
+
         function openAddModal() { 
             document.getElementById('addModal').classList.add('active'); 
             document.getElementById('authMethod').value = 'token';
@@ -1949,6 +3256,7 @@ async function UsagePanel管理面板(TOKEN) {
             document.getElementById('addModal').classList.remove('active');
             document.getElementById('newName').value = '';
             document.getElementById('newAccountID').value = '';
+            document.getElementById('newGlobalAccountID').value = '';
             document.getElementById('newAPIToken').value = '';
             document.getElementById('newEmail').value = '';
             document.getElementById('newGlobalAPIKey').value = '';
@@ -1968,6 +3276,7 @@ async function UsagePanel管理面板(TOKEN) {
                     return;
                 }
             } else {
+                accountID = document.getElementById('newGlobalAccountID').value || null;
                 email = document.getElementById('newEmail').value;
                 globalAPIKey = document.getElementById('newGlobalAPIKey').value;
                 if (!name || !email || !globalAPIKey) {
